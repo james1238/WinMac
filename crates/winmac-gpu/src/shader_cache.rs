@@ -2367,4 +2367,14 @@ mod tests {
             translation_build(winmac_shader::emit::Options { halves_group_skip: false, ..off })
         );
     }
+
+    #[test]
+    fn the_cache_keys_on_meet_pingpong() {
+        let base = winmac_shader::emit::Options { shader_clean: winmac_shader::emit::clean::ALL, ..Default::default() };
+        let pp = winmac_shader::emit::Options {
+            shader_clean: winmac_shader::emit::clean::ALL | winmac_shader::emit::clean::MEET_PINGPONG,
+            ..base
+        };
+        assert_ne!(translation_build(base), translation_build(pp));
+    }
 }

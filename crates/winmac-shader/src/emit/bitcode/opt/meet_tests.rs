@@ -3,7 +3,7 @@
 
 use super::super::{Attr, Bin, First, Module, Skip, Term, V, Votes, pred};
 use super::group::{Did, Group, differs};
-use super::{ALL, DEAD, MEET};
+use super::{ALL, DEAD, MEET, MEET_PINGPONG};
 
 /// A program under construction: the block being written, and what it calls.
 struct Kit {
@@ -670,4 +670,106 @@ fn random_groups_do_what_they_did_with_own_branches() {
     }
     assert!(skips > 400, "{skips} own branches");
     assert!(reads[1] <= reads[0], "{reads:?}");
+}
+
+/// [`MEET_PINGPONG`]: a self-exposed loop hand-over drops its post-load barrier via
+/// 1-bit parity ping-pong double-buffering and stays exact under skewed wave order.
+#[test]
+fn pingpong_drops_second_loop_barrier() {
+    for size in SIZES {
+        let mut k = Kit::new(size);
+        let i32t = k.m.int(32);
+        let limit = k.m.i32(5);
+        let one = k.m.i32(1);
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        let entry = k.b;
+        k.m.terminate(entry, Term::Br(head));
+        let idx = k.m.phi(head, i32t);
+        let acc = k.m.phi(head, i32t);
+        k.b = head;
+        let x = k.m.bin(k.b, Bin::Xor, k.flat, idx);
+        let low = k.m.bin(k.b, Bin::And, x, one);
+        let z0 = k.m.i32(0);
+        let bit = k.m.cmp(k.b, pred::NE, low, z0);
+        let v = k.votes(bit, true);
+        let next_acc = k.m.bin(k.b, Bin::Add, acc, v);
+        let next_idx = k.m.bin(k.b, Bin::Add, idx, one);
+        let more = k.m.cmp(k.b, pred::IULT, next_idx, limit);
+        let latch = k.b;
+        k.m.terminate(latch, Term::CondBr(more, head, exit));
+        let zero = k.m.i32(0);
+        k.m.set_phi(idx, vec![(zero, entry), (next_idx, latch)]);
+        k.m.set_phi(acc, vec![(zero, entry), (next_acc, latch)]);
+        k.b = exit;
+        k.write(0, acc);
+        let (barriers, met, m) = k.clean_named(ALL | MEET_PINGPONG, &format!("pingpong loop {size:?}"));
+        super::check::ssa(&m).expect("valid SSA");
+        assert_eq!(barriers, [2, 1], "post-load barrier dropped: {barriers:?}");
+        assert!(met[1] * 2 == met[0], "dynamic barriers halved: {met:?}");
+    }
+}
+
+/// [`MEET_PINGPONG`] occupancy-tier guard: doubling LDS slots must not cross an
+/// Apple Silicon 32 KiB threadgroup-memory occupancy cliff (e.g., 16 KiB 2 -> 1).
+#[test]
+fn pingpong_respects_tgsm_occupancy_tier() {
+    let build = |extra_dwords: u32| {
+        let mut k = Kit::new([64, 1, 1]);
+        let i32t = k.m.int(32);
+        let pad_ty = k.m.array(extra_dwords, i32t);
+        let _ = k.m.global("title_lds", pad_ty, 3);
+        let limit = k.m.i32(4);
+        let one = k.m.i32(1);
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        let entry = k.b;
+        k.m.terminate(entry, Term::Br(head));
+        let idx = k.m.phi(head, i32t);
+        let acc = k.m.phi(head, i32t);
+        k.b = head;
+        let x = k.m.bin(k.b, Bin::Xor, k.flat, idx);
+        let low = k.m.bin(k.b, Bin::And, x, one);
+        let z0 = k.m.i32(0);
+        let bit = k.m.cmp(k.b, pred::NE, low, z0);
+        let v = k.votes(bit, true);
+        let next_acc = k.m.bin(k.b, Bin::Add, acc, v);
+        let next_idx = k.m.bin(k.b, Bin::Add, idx, one);
+        let more = k.m.cmp(k.b, pred::IULT, next_idx, limit);
+        let latch = k.b;
+        k.m.terminate(latch, Term::CondBr(more, head, exit));
+        let zero = k.m.i32(0);
+        k.m.set_phi(idx, vec![(zero, entry), (next_idx, latch)]);
+        k.m.set_phi(acc, vec![(zero, entry), (next_acc, latch)]);
+        k.b = exit;
+        k.write(0, acc);
+        k
+    };
+    let (bars_cliff, _, m_cliff) = build(4094).clean_named(ALL | MEET_PINGPONG, "pingpong 16KiB cliff");
+    super::check::ssa(&m_cliff).expect("valid SSA");
+    assert_eq!(bars_cliff, [2, 2], "must not cross 16 KiB occupancy cliff: {bars_cliff:?}");
+
+    let (bars_ok, _, m_ok) = build(3072).clean_named(ALL | MEET_PINGPONG, "pingpong 12KiB same tier");
+    super::check::ssa(&m_ok).expect("valid SSA");
+    assert_eq!(bars_ok, [2, 1], "within-tier ping-pong should still drop barrier: {bars_ok:?}");
+}
+
+/// [`MEET_PINGPONG`] across 120 randomized whole-threadgroup programs (skewed and
+/// unskewed host-wave scheduling, 1-wave and 2-wave thread groups).
+#[test]
+fn random_groups_do_what_they_did_with_pingpong() {
+    let (mut base_bars, mut opt_bars) = (0usize, 0usize);
+    let (mut base_met, mut opt_met) = (0u32, 0u32);
+    for seed in 1..=120 {
+        for base_passes in [MEET, ALL] {
+            let (b0, m0, _) = random_group(seed).clean_named(base_passes, &format!("base {seed} p={base_passes}"));
+            let passes = base_passes | MEET_PINGPONG;
+            let (b1, m1, m) = random_group(seed).clean_named(passes, &format!("pp {seed} p={passes}"));
+            super::check::ssa(&m).unwrap_or_else(|e| panic!("SSA error on seed {seed}: {e}"));
+            base_bars += b0[1];
+            opt_bars += b1[1];
+            base_met += m0[1];
+            opt_met += m1[1];
+        }
+    }
+    assert!(opt_bars < base_bars, "expected fewer static barriers: base={base_bars} opt={opt_bars}");
+    assert!(opt_met < base_met, "expected fewer dynamic meetings: base={base_met} opt={opt_met}");
 }

@@ -1227,6 +1227,8 @@ pub mod clean {
     pub const BITS: u32 = super::bitcode::opt::BITS;
     /// Read-only buffer SRV loads reused across blocks where no device write intervenes.
     pub const SRV_LOADS: u32 = super::bitcode::opt::SRV_LOADS;
+    /// Double-buffered ping-pong loop hand-overs eliminating post-load loop barriers.
+    pub const MEET_PINGPONG: u32 = super::bitcode::opt::MEET_PINGPONG;
     /// A cube lookup is given its direction instead of the console's face coordinates turned back into one.
     pub const CUBE_DIRECT: u32 = super::bitcode::opt::CUBE_DIRECT;
     /// Typed buffers are read and written through their float view alone.
