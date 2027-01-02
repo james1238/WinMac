@@ -966,6 +966,35 @@ pub struct Options {
     /// nothing of the title's structure (`queries::own_lanes`;
     /// `WINMAC_RAY_OWN_LANES=1`). The shader cache keys on it. Mac.
     pub ray_own_lanes: bool,
+    /// With [`Options::ray_queries`]: bit-exact ray-query lowering
+    /// optimisations (`lower::bvh`, `WINMAC_RAY_QUERY_OPT=1`): dead
+    /// committed-branch elimination on `Opaque::ForceNon` candidate loops,
+    /// unused `Fed` pruning in `query_step`, one-shot `rayQuery_Proceed` on
+    /// statically opaque queries, direct constant hit fields, and per-block
+    /// triangle-vertex pool lookup caching. The shader cache keys on it. Mac.
+    pub ray_query_opt: bool,
+    /// A loop that a number of its own ends well below the lowering's limit of
+    /// passes is not counted (`bitcode::opt::counted_loops`;
+    /// `WINMAC_COUNTED_LOOPS=1`), with [`Options::shader_clean`]'s pass for
+    /// constants. The same results. The shader cache keys on it. Mac.
+    pub counted_loops: bool,
+    /// A pixel program with a loop, no discard of its own and no output but
+    /// colours holds no discard: a pixel that comes to the lowering's limit of
+    /// loop passes writes zeros (`bitcode::opt::loop_stop`;
+    /// `WINMAC_NO_LOOP_DISCARD=1`). The same results where loops end by
+    /// themselves. The shader cache keys on it. Mac.
+    pub no_loop_discard: bool,
+    /// Hand-overs between the halves of a console wave that follow each other
+    /// wait for the group once (`bitcode::opt::meet_together`;
+    /// `WINMAC_MEET_TOGETHER=1`), with [`Options::shader_clean`]'s pass for
+    /// them: the same results. The shader cache keys on it. Mac.
+    pub meet_together: bool,
+    /// Reads of neighbouring dwords of a read-only buffer are one read
+    /// (`bitcode::opt::join_reads`; `WINMAC_JOIN_READS`): 0 off, 1 within a
+    /// block, 2 also across a branch that comes together again. The same
+    /// results, where the converter adds no bounds checks. The shader cache
+    /// keys on it. Mac.
+    pub join_reads: u8,
     /// The BVH node test by node kind (`lower::bvh`, `Mac::bvh_branch`,
     /// `WINMAC_BVH_BRANCH`): 0 as before, 1 a branch per kind, 2 that
     /// and the box bounds decoded per layout. Mode 3 also simplifies
@@ -1227,6 +1256,10 @@ pub mod clean {
     pub const BITS: u32 = super::bitcode::opt::BITS;
     /// Read-only buffer SRV loads reused across blocks where no device write intervenes.
     pub const SRV_LOADS: u32 = super::bitcode::opt::SRV_LOADS;
+    /// Group-uniform lockstep branch barrier elimination (including across uniform loops).
+    pub const MEET_UNIFORM: u32 = super::bitcode::opt::MEET_UNIFORM;
+    /// Double-buffered ping-pong loop hand-overs eliminating post-load loop barriers.
+    pub const MEET_PINGPONG: u32 = super::bitcode::opt::MEET_PINGPONG;
     /// A cube lookup is given its direction instead of the console's face coordinates turned back into one.
     pub const CUBE_DIRECT: u32 = super::bitcode::opt::CUBE_DIRECT;
     /// Typed buffers are read and written through their float view alone.
@@ -1694,6 +1727,10 @@ fn emit_pruned(
     // Mac (`Options::shader_clean`): the modules made from here on get the
     // clean-up passes.
     let _clean = shader::CleanScope::new(options.shader_clean);
+    let _counted_loops = shader::CountedLoopsScope::new(options.counted_loops);
+    let _no_loop_discard = shader::NoLoopDiscardScope::new(options.no_loop_discard);
+    let _meet_together = shader::MeetTogetherScope::new(options.meet_together);
+    let _join_reads = shader::JoinReadsScope::new(options.join_reads);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     // Mac (`Options::ray_queries`): the program with its walks of a
@@ -1922,6 +1959,7 @@ fn emit_form_with(
             atomic_native: options.atomic_native,
             ray_strict: options.ray_strict,
             ray_max_dist: options.ray_max_dist,
+            ray_query_opt: options.ray_query_opt,
             nan_bits: options.nan_bits,
             halves_order: options.halves_order,
             fast_math: options.fast_math,

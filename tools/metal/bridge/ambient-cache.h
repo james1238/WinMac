@@ -5,6 +5,7 @@
 static id<MTLBuffer> ambient_depth;
 static id<MTLComputePipelineState> cached_gather, cached_raise, cached_hold, cached_hold_f;
 static MTLSize cached_raise_threads;
+static BOOL ambient_bh_enabled;
 // Guarded by `submit_lock`.
 static struct { u64 tex; uint32_t w, h, near_z_bits, tan_y_bits; } ambient_depth_key;
 
@@ -33,4 +34,32 @@ static inline id<MTLComputePipelineState> ambient_depth_match_hold(const u64 *o)
         cs[3] == ambient_depth_key.near_z_bits && cs[4] == ambient_depth_key.tan_y_bits)
         return hp;
     return nil;
+}
+
+// WINMAC_METAL_AMBIENT_BH: exact-centroid Barnes-Hut multipole gather (4x4 cell blocks).
+// WINMAC_METAL_AMBIENT_HOLD_EARLY: exact lower-bound early-exit in ambient_hold (cloth) and ambient_hold_f.
+// Enabled by default on Apple family 9 (measured on Apple M3 Pro only); preserve previous behavior on
+// other GPU families until validated.
+static inline void ambient_bh_configure(int family, int *bhInvTheta2Out, BOOL *useHoldEarlyOut)
+{
+    const char *bh = getenv("WINMAC_METAL_AMBIENT_BH");
+    int bhMode = (bh && bh[0]) ? atoi(bh) : (family == 1009 ? 1 : 0);
+    ambient_bh_enabled = (bhMode > 0);
+    int invTheta2 = (bhMode >= 2) ? 16 : 9;
+    const char *holdEarly = getenv("WINMAC_METAL_AMBIENT_HOLD_EARLY");
+    *useHoldEarlyOut = (holdEarly && holdEarly[0]) ? (strcmp(holdEarly, "0") != 0) : (family == 1009);
+    *bhInvTheta2Out = invTheta2;
+    if (ambient_bh_enabled)
+        fprintf(stderr, "winmac_metal: ambient Barnes-Hut multipole enabled (WINMAC_METAL_AMBIENT_BH=%d, inv_theta2=%d)\n", bhMode >= 2 ? 2 : 1, invTheta2);
+}
+
+static inline BOOL ambient_bh_gather_dims(u64 pass, const u64 *o, id<MTLComputePipelineState> ap, MTLSize *groups, MTLSize *threads)
+{
+    if (pass == 3 && ambient_bh_enabled && o[4] == 20 && o[5] == 45 && o[6] == 1 && ap.maxTotalThreadsPerThreadgroup >= 64) {
+        // 8x8 threadgroups (two 8x4 spatial SIMD groups) maximize simd_any() coherence for Barnes-Hut.
+        *groups = MTLSizeMake(20, 12, 1);
+        *threads = MTLSizeMake(8, 8, 1);
+        return YES;
+    }
+    return NO;
 }

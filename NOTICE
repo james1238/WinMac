@@ -50,7 +50,9 @@ authors is kept; they are not WinMac's own work:
   crates/winmac-hle/src/modules/title_controls.rs and
   crates/winmac-loader/src/callhook.rs;
 - changes in crates/winmac-shader/src/emit/bitcode.rs and
-  tools/metal/bridge/memory-writable.h.
+  tools/metal/bridge/memory-writable.h;
+- in crates/winmac-shader/src/emit/bitcode/opt/: join_reads.rs, loop_stop.rs
+  and meet_together.rs.
 
 The reflections at the full render size (apps/winmac/src/gi_ultra.rs and
 crates/winmac-shader/src/emit/full_reflections.rs) are adapted from work there

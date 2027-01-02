@@ -475,6 +475,43 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    // And `WINMAC_COUNTED_LOOPS=1`; off, nothing.
+    let key = if options.counted_loops {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"counted loops v1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And `WINMAC_NO_LOOP_DISCARD=1`; off, nothing.
+    let key = if options.no_loop_discard {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"no loop discard v1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And `WINMAC_MEET_TOGETHER=1`; off, nothing.
+    let key = if options.meet_together {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"meet together v1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And `WINMAC_JOIN_READS`; off, nothing.
+    let key = if options.join_reads != 0 {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"join reads v1");
+        h.update(&[options.join_reads]);
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And built-in constants of 16-bit sources as 16-bit numbers
     // (`WINMAC_F16_CONST=1`); off, nothing.
     let key = if options.f16_const {
@@ -555,6 +592,10 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
         // (`WINMAC_RAY_OWN_LANES=1`; off, nothing.)
         if options.ray_own_lanes {
             h.update(b"own lanes 1");
+        }
+        // (`WINMAC_RAY_QUERY_OPT=1`; off, nothing.)
+        if options.ray_query_opt {
+            h.update(b"ray query opt 2");
         }
         *h.finalize().as_bytes()
     } else {
@@ -933,6 +974,11 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         bvh_miss: crate::mac_switches::bvh_miss(),
         ray_queries: crate::mac_switches::ray_queries(),
         ray_own_lanes: crate::mac_switches::ray_own_lanes(),
+        ray_query_opt: crate::mac_switches::ray_query_opt(),
+        counted_loops: crate::mac_switches::counted_loops(),
+        no_loop_discard: crate::mac_switches::no_loop_discard(),
+        meet_together: crate::mac_switches::meet_together(),
+        join_reads: crate::mac_switches::join_reads(),
         bvh_branch: crate::mac_switches::bvh_branch(),
         lds_rounds: crate::mac_switches::lds_rounds(),
         lds_waits: crate::mac_switches::lds_waits(),
@@ -1824,6 +1870,47 @@ mod tests {
         assert_ne!(translation_build(queries), translation_build(winmac_shader::emit::Options { ray_queries: true, ..own }));
     }
 
+    /// `WINMAC_RAY_QUERY_OPT` changes only programs whose walks are ray queries.
+    #[test]
+    fn the_cache_keys_on_ray_query_opt() {
+        let off = winmac_shader::emit::Options::default();
+        let opt = winmac_shader::emit::Options { ray_query_opt: true, ..off };
+        assert_eq!(translation_build(off), translation_build(opt));
+        let queries = winmac_shader::emit::Options { ray_queries: true, ..off };
+        assert_ne!(translation_build(queries), translation_build(winmac_shader::emit::Options { ray_queries: true, ..opt }));
+    }
+
+    #[test]
+    fn the_cache_keys_on_counted_loops() {
+        let off = winmac_shader::emit::Options::default();
+        let on = winmac_shader::emit::Options { counted_loops: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+    }
+
+    #[test]
+    fn the_cache_keys_on_no_loop_discard() {
+        let off = winmac_shader::emit::Options::default();
+        let on = winmac_shader::emit::Options { no_loop_discard: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+    }
+
+    #[test]
+    fn the_cache_keys_on_meet_together() {
+        let off = winmac_shader::emit::Options::default();
+        let on = winmac_shader::emit::Options { meet_together: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+    }
+
+    #[test]
+    fn the_cache_keys_on_join_reads() {
+        let off = winmac_shader::emit::Options::default();
+        let one = winmac_shader::emit::Options { join_reads: 1, ..off };
+        let two = winmac_shader::emit::Options { join_reads: 2, ..off };
+        assert_ne!(translation_build(off), translation_build(one));
+        assert_ne!(translation_build(one), translation_build(two));
+        assert_ne!(translation_build(off), translation_build(two));
+    }
+
     #[test]
     fn the_cache_keys_on_f16_lean_native_f16_and_fast_minmax() {
         let off = winmac_shader::emit::Options::default();
@@ -2366,5 +2453,27 @@ mod tests {
             translation_build(off),
             translation_build(winmac_shader::emit::Options { halves_group_skip: false, ..off })
         );
+    }
+
+    #[test]
+    fn the_cache_keys_on_meet_uniform_and_pingpong() {
+        let base = winmac_shader::emit::Options { shader_clean: winmac_shader::emit::clean::ALL, ..Default::default() };
+        let uni = winmac_shader::emit::Options {
+            shader_clean: winmac_shader::emit::clean::ALL | winmac_shader::emit::clean::MEET_UNIFORM,
+            ..base
+        };
+        let pp = winmac_shader::emit::Options {
+            shader_clean: winmac_shader::emit::clean::ALL | winmac_shader::emit::clean::MEET_PINGPONG,
+            ..base
+        };
+        let both = winmac_shader::emit::Options {
+            shader_clean: winmac_shader::emit::clean::ALL
+                | winmac_shader::emit::clean::MEET_UNIFORM
+                | winmac_shader::emit::clean::MEET_PINGPONG,
+            ..base
+        };
+        let keys: std::collections::HashSet<&[u8; 32]> =
+            [base, uni, pp, both].into_iter().map(translation_build).collect();
+        assert_eq!(keys.len(), 4);
     }
 }

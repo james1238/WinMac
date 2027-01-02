@@ -261,6 +261,12 @@ While the city streams in, the game's job threads take the fast cores, and the t
 
 An M4 Max with many fast cores gained nothing clear. On an M1 Pro the game froze once in its one run with the switch on; whether the switch caused it is not known. Set it back to `0` if that happens.
 
+### Repeated index checks with hardware rays
+
+**Metal 4, Apple family 10, measured on M5 Pro only.** To try grouping adjacent index checks, set
+`WINMAC_METAL_RT_INDEX_BATCH=1` (off by default). It reduced dispatches in synthetic tests.
+Gameplay performance has not been measured. See [tuning](docs/tuning.md) for the requirements.
+
 ### Uneven motion with MetalFX frame generation at low frame rates
 
 With the rebuilt audio driver, `WINMAC_AUDIO_SHARED_CLOCK=1` keeps shared playback

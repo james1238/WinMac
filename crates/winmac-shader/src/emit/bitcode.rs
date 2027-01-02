@@ -310,6 +310,8 @@ pub(crate) struct Module {
     pub one_wave: bool,
     /// The thread group's size and the group-shared dwords the program has, for [`opt::BITS`].
     pub lds_shape: Option<([u32; 3], u32)>,
+    /// Whether hand-overs that follow each other share a wait ([`opt::MEET`], `emit::Options::meet_together`; mac).
+    pub meet_together: bool,
 }
 
 impl Module {

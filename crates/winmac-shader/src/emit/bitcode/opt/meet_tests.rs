@@ -3,7 +3,7 @@
 
 use super::super::{Attr, Bin, First, Module, Skip, Term, V, Votes, pred};
 use super::group::{Did, Group, differs};
-use super::{ALL, DEAD, MEET};
+use super::{ALL, DEAD, MEET, MEET_PINGPONG, MEET_UNIFORM};
 
 /// A program under construction: the block being written, and what it calls.
 struct Kit {
@@ -15,6 +15,7 @@ struct Kit {
     flat: V,
     slots: u32,
     decisions: Option<V>,
+    later: Vec<V>,
 }
 
 impl Kit {
@@ -35,7 +36,7 @@ impl Kit {
         let k96 = m.i32(96);
         let flat = m.call(b, id, vec![k96]);
         m.one_wave = size.iter().product::<u32>() <= 64;
-        Kit { m, b, size, load, store, flat, slots: 0, decisions: None }
+        Kit { m, b, size, load, store, flat, slots: 0, decisions: None, later: Vec::new() }
     }
 
     /// What every lane holds alike: field `n` of a constant buffer.
@@ -47,6 +48,17 @@ impl Kit {
     fn write(&mut self, at: u32, x: V) {
         let at = self.m.i32(at);
         self.m.call(self.b, self.store, vec![at, x]);
+    }
+
+    /// What [`Kit::write_later`] stores.
+    fn set_later(&mut self, x: V) {
+        self.later.push(x);
+    }
+
+    fn write_later(&mut self) {
+        for (n, x) in (50..).zip(std::mem::take(&mut self.later)) {
+            self.write(n, x);
+        }
     }
 
     /// A store by the lanes `own` holds in.
@@ -194,6 +206,12 @@ impl Kit {
         (0..12).map(|n| Group::run(&self.m, INPUTS[n / 2], self.size, n % 2 != 0)).collect()
     }
 
+    /// The program with hand-overs that share a wait ([`super::meet_together`]).
+    fn together(mut self) -> Self {
+        self.m.meet_together = true;
+        self
+    }
+
     /// Ends the program, runs `passes` over it and checks that every thread does what it did. Returns the barriers
     /// written without and with them, and the group's meetings in both.
     fn clean(self, passes: u32) -> ([usize; 2], [u32; 2], Module) {
@@ -254,6 +272,54 @@ fn a_lane_goes_round_code_by_itself_where_nothing_in_it_meets() {
         let (barriers, ..) = k.clean(DEAD | MEET);
         assert_eq!(barriers, want);
     }
+}
+
+/// Two hand-overs in a row share a wait, unless the second hands over what the first gave, or something is stored
+/// between. In a loop one wait stays behind the loads.
+#[test]
+fn hand_overs_in_a_row_share_a_wait() {
+    for size in SIZES {
+        for (between, want) in [("", 1), ("reads the first", 2), ("a store", 2)] {
+            let mut k = Kit::new(size).together();
+            let (limit, other) = (k.field(0), k.field(1));
+            let bit = k.m.cmp(k.b, pred::IULT, k.flat, limit);
+            let one = k.votes(bit, false);
+            if between == "a store" {
+                k.write(2, one);
+            }
+            let other = if between == "reads the first" { one } else { other };
+            let bit = k.m.cmp(k.b, pred::IULT, other, k.flat);
+            let two = k.votes(bit, false);
+            k.write(0, one);
+            k.write(1, two);
+            let (barriers, ..) = k.clean(DEAD | MEET);
+            assert_eq!(barriers, [2, want], "{between}");
+        }
+    }
+    let mut k = Kit::new([8, 8, 1]).together();
+    let i32t = k.m.int(32);
+    let (head, out, entry) = (k.m.new_block(), k.m.new_block(), k.b);
+    k.m.terminate(entry, Term::Br(head));
+    let count = k.m.phi(head, i32t);
+    k.b = head;
+    for n in 0..3 {
+        let field = k.field(n);
+        let limit = k.m.bin(head, Bin::Add, field, count);
+        let bit = k.m.cmp(head, pred::IULT, k.flat, limit);
+        let x = k.votes(bit, true);
+        k.set_later(x);
+    }
+    let one = k.m.i32(1);
+    let next = k.m.bin(head, Bin::Add, count, one);
+    k.write_later();
+    let (zero, three) = (k.m.i32(0), k.m.i32(3));
+    let more = k.m.cmp(head, pred::IULT, next, three);
+    k.m.terminate(head, Term::CondBr(more, head, out));
+    k.m.set_phi(count, vec![(zero, entry), (next, head)]);
+    k.b = out;
+    let (barriers, met, _) = k.clean(DEAD | MEET);
+    assert_eq!(barriers, [6, 2]);
+    assert!(met[1] < met[0]);
 }
 
 /// The first lane's value is the lane's own where all that read it hold it alike.
@@ -628,6 +694,22 @@ fn random_group(seed: u64) -> Kit {
     g.k
 }
 
+/// The same groups with hand-overs that share a wait, more of them in a row.
+#[test]
+fn random_groups_do_what_they_did_with_shared_waits() {
+    let mut barriers = [0; 2];
+    for seed in 1..=120 {
+        let after = |together: bool| {
+            let k = random_group(seed);
+            let k = if together { k.together() } else { k };
+            k.clean_named(if seed % 2 == 0 { MEET } else { ALL }, &format!("program {seed}, together {together}")).0[1]
+        };
+        barriers[0] += after(false);
+        barriers[1] += after(true);
+    }
+    assert!(barriers[1] + 15 < barriers[0], "{barriers:?}");
+}
+
 #[test]
 fn random_groups_do_what_they_did() {
     let (mut barriers, mut met) = ([0; 2], [0; 2]);
@@ -670,4 +752,190 @@ fn random_groups_do_what_they_did_with_own_branches() {
     }
     assert!(skips > 400, "{skips} own branches");
     assert!(reads[1] <= reads[0], "{reads:?}");
+}
+
+/// [`MEET_UNIFORM`]: a uniform `Votes::First` / `Votes::Any` / `Votes::All` loop-exit
+/// branch drops its lockstep barrier even when the loop contains another barrier.
+#[test]
+fn uniform_loop_decision_drops_barrier() {
+    for size in SIZES {
+        for by in [Votes::First, Votes::Any, Votes::All] {
+            let mut k = Kit::new(size);
+            let i32t = k.m.int(32);
+            let limit = k.field(0);
+            let three = k.m.i32(3);
+            let limit = k.m.bin(k.b, Bin::And, limit, three);
+            let one = k.m.i32(1);
+            let limit = k.m.bin(k.b, Bin::Add, limit, one);
+            let (head, exit) = (k.m.new_block(), k.m.new_block());
+            let entry = k.b;
+            k.m.terminate(entry, Term::Br(head));
+            let idx = k.m.phi(head, i32t);
+            let acc = k.m.phi(head, i32t);
+            k.b = head;
+            let bit = k.m.cmp(k.b, pred::IULT, k.flat, limit);
+            let v = k.votes(bit, true);
+            let next_acc = k.m.bin(k.b, Bin::Xor, acc, v);
+            let next_idx = k.m.bin(k.b, Bin::Add, idx, one);
+            let more = k.m.cmp(k.b, pred::IULT, next_idx, limit);
+            let group = k.decide(more, by);
+            let latch = k.b;
+            k.m.terminate(latch, Term::CondBr(group, head, exit));
+            let zero = k.m.i32(0);
+            k.m.set_phi(idx, vec![(zero, entry), (next_idx, latch)]);
+            k.m.set_phi(acc, vec![(zero, entry), (next_acc, latch)]);
+            k.b = exit;
+            k.write(0, acc);
+            let (barriers, _, m) = k.clean_named(ALL | MEET_UNIFORM, &format!("uniform loop {size:?} {by:?}"));
+            super::check::ssa(&m).expect("valid SSA");
+            assert!(barriers[1] < barriers[0], "expected uniform loop decision barrier dropped: {barriers:?}");
+            // With MEET_UNIFORM, only the single `votes` hand-over remains (its 2 barriers);
+            // the `decide` meeting is gone completely.
+            assert_eq!(barriers[1], 2, "only votes barriers remain: {barriers:?}");
+        }
+    }
+}
+
+/// [`MEET_PINGPONG`]: a self-exposed loop hand-over drops its post-load barrier via
+/// 1-bit parity ping-pong double-buffering and stays exact under skewed wave order.
+#[test]
+fn pingpong_drops_second_loop_barrier() {
+    for size in SIZES {
+        let mut k = Kit::new(size);
+        let i32t = k.m.int(32);
+        let limit = k.m.i32(5);
+        let one = k.m.i32(1);
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        let entry = k.b;
+        k.m.terminate(entry, Term::Br(head));
+        let idx = k.m.phi(head, i32t);
+        let acc = k.m.phi(head, i32t);
+        k.b = head;
+        let x = k.m.bin(k.b, Bin::Xor, k.flat, idx);
+        let low = k.m.bin(k.b, Bin::And, x, one);
+        let z0 = k.m.i32(0);
+        let bit = k.m.cmp(k.b, pred::NE, low, z0);
+        let v = k.votes(bit, true);
+        let next_acc = k.m.bin(k.b, Bin::Add, acc, v);
+        let next_idx = k.m.bin(k.b, Bin::Add, idx, one);
+        let more = k.m.cmp(k.b, pred::IULT, next_idx, limit);
+        let latch = k.b;
+        k.m.terminate(latch, Term::CondBr(more, head, exit));
+        let zero = k.m.i32(0);
+        k.m.set_phi(idx, vec![(zero, entry), (next_idx, latch)]);
+        k.m.set_phi(acc, vec![(zero, entry), (next_acc, latch)]);
+        k.b = exit;
+        k.write(0, acc);
+        let (barriers, met, m) = k.clean_named(ALL | MEET_PINGPONG, &format!("pingpong loop {size:?}"));
+        super::check::ssa(&m).expect("valid SSA");
+        assert_eq!(barriers, [2, 1], "post-load barrier dropped: {barriers:?}");
+        assert!(met[1] * 2 == met[0], "dynamic barriers halved: {met:?}");
+    }
+}
+
+/// [`MEET_PINGPONG`] refuses to cross a 32 KiB threadgroup-memory occupancy tier
+/// (e.g., 16 KiB -> >16 KiB, which would halve active threadgroups per core),
+/// while still applying when existing LDS leaves headroom within the same tier.
+#[test]
+fn pingpong_respects_tgsm_occupancy_tier() {
+    let build = |extra_dwords: u32| {
+        let mut k = Kit::new([64, 1, 1]);
+        let i32t = k.m.int(32);
+        let pad_ty = k.m.array(extra_dwords, i32t);
+        let _ = k.m.global("title_lds", pad_ty, 3);
+        let limit = k.m.i32(4);
+        let one = k.m.i32(1);
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        let entry = k.b;
+        k.m.terminate(entry, Term::Br(head));
+        let idx = k.m.phi(head, i32t);
+        let acc = k.m.phi(head, i32t);
+        k.b = head;
+        let x = k.m.bin(k.b, Bin::Xor, k.flat, idx);
+        let low = k.m.bin(k.b, Bin::And, x, one);
+        let z0 = k.m.i32(0);
+        let bit = k.m.cmp(k.b, pred::NE, low, z0);
+        let v = k.votes(bit, true);
+        let next_acc = k.m.bin(k.b, Bin::Add, acc, v);
+        let next_idx = k.m.bin(k.b, Bin::Add, idx, one);
+        let more = k.m.cmp(k.b, pred::IULT, next_idx, limit);
+        let latch = k.b;
+        k.m.terminate(latch, Term::CondBr(more, head, exit));
+        let zero = k.m.i32(0);
+        k.m.set_phi(idx, vec![(zero, entry), (next_idx, latch)]);
+        k.m.set_phi(acc, vec![(zero, entry), (next_acc, latch)]);
+        k.b = exit;
+        k.write(0, acc);
+        k
+    };
+    // 16 KiB - 8 B (4094 dwords + 2-dword votes slot = exact 16 KiB, tier = 2):
+    // doubling the slot crosses 16 KiB into tier 1, so ping-pong must skip.
+    let (bars_cliff, _, m_cliff) = build(4094).clean_named(ALL | MEET_PINGPONG, "pingpong 16KiB cliff");
+    super::check::ssa(&m_cliff).expect("valid SSA");
+    assert_eq!(bars_cliff, [2, 2], "must not cross 16 KiB occupancy cliff: {bars_cliff:?}");
+
+    // 12 KiB (3072 dwords, tier = 2 before and after): ping-pong still applies.
+    let (bars_ok, _, m_ok) = build(3072).clean_named(ALL | MEET_PINGPONG, "pingpong 12KiB same tier");
+    super::check::ssa(&m_ok).expect("valid SSA");
+    assert_eq!(bars_ok, [2, 1], "within-tier ping-pong should still drop barrier: {bars_ok:?}");
+}
+
+/// [`MEET_UNIFORM`] negative test: a per-lane divergent loop decision must keep
+/// its lockstep barrier so waves stay synchronized on loop exit.
+#[test]
+fn divergent_loop_decision_keeps_barrier() {
+    for size in SIZES {
+        let mut k = Kit::new(size);
+        let i32t = k.m.int(32);
+        let three = k.m.i32(3);
+        let one = k.m.i32(1);
+        // Per-lane trip count: lane `flat` runs `(flat & 3) + 1` iterations.
+        let my_limit = k.m.bin(k.b, Bin::And, k.flat, three);
+        let my_limit = k.m.bin(k.b, Bin::Add, my_limit, one);
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        let entry = k.b;
+        k.m.terminate(entry, Term::Br(head));
+        let idx = k.m.phi(head, i32t);
+        let acc = k.m.phi(head, i32t);
+        k.b = head;
+        let bit = k.m.cmp(k.b, pred::IULT, idx, my_limit);
+        let v = k.votes(bit, true);
+        let next_acc = k.m.bin(k.b, Bin::Xor, acc, v);
+        let next_idx = k.m.bin(k.b, Bin::Add, idx, one);
+        let more = k.m.cmp(k.b, pred::IULT, next_idx, my_limit);
+        let group = k.decide(more, Votes::Any);
+        let latch = k.b;
+        k.m.terminate(latch, Term::CondBr(group, head, exit));
+        let zero = k.m.i32(0);
+        k.m.set_phi(idx, vec![(zero, entry), (next_idx, latch)]);
+        k.m.set_phi(acc, vec![(zero, entry), (next_acc, latch)]);
+        k.b = exit;
+        k.write(0, acc);
+        let (barriers, _, m) = k.clean_named(ALL | MEET_UNIFORM, &format!("divergent loop {size:?}"));
+        super::check::ssa(&m).expect("valid SSA");
+        // Both meetings (`votes` and the divergent loop `decide`) must stay.
+        assert!(barriers[1] >= 2, "divergent loop decision barrier must stay: {barriers:?}");
+    }
+}
+
+/// [`MEET_UNIFORM`] + [`MEET_PINGPONG`] across 120 randomized whole-threadgroup programs
+/// (both skewed and unskewed host-wave scheduling, 1-wave and 2-wave thread groups).
+#[test]
+fn random_groups_do_what_they_did_with_uniform_and_pingpong() {
+    let (mut base_bars, mut opt_bars) = (0usize, 0usize);
+    let (mut base_met, mut opt_met) = (0u32, 0u32);
+    for seed in 1..=120 {
+        for base_passes in [MEET, ALL] {
+            let (b0, m0, _) = random_group(seed).clean_named(base_passes, &format!("base {seed} p={base_passes}"));
+            let passes = base_passes | MEET_UNIFORM | MEET_PINGPONG;
+            let (b1, m1, m) = random_group(seed).clean_named(passes, &format!("uni+pp {seed} p={passes}"));
+            super::check::ssa(&m).unwrap_or_else(|e| panic!("SSA error on seed {seed}: {e}"));
+            base_bars += b0[1];
+            opt_bars += b1[1];
+            base_met += m0[1];
+            opt_met += m1[1];
+        }
+    }
+    assert!(opt_bars < base_bars, "expected fewer static barriers: base={base_bars} opt={opt_bars}");
+    assert!(opt_met < base_met, "expected fewer dynamic meetings: base={base_met} opt={opt_met}");
 }

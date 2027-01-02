@@ -52,6 +52,7 @@ const ORDER: Mac = Mac {
     atomic_native: false,
     ray_strict: false,
     ray_max_dist: None,
+    ray_query_opt: false,
     nan_bits: false,
     halves_order: false,
     fast_math: false,

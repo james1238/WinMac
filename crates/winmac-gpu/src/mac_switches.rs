@@ -981,6 +981,106 @@ pub(crate) fn ray_own_lanes() -> bool {
     })
 }
 
+/// With [`ray_queries`]: bit-exact ray-query lowering optimisations
+/// (`winmac_shader::emit::Options::ray_query_opt`, `emit::lower::bvh`): dead committed-branch
+/// removal on `Opaque::ForceNon` candidate loops, unused `Fed` pruning, one-shot `rayQuery_Proceed`
+/// on statically opaque queries, direct constant hit fields, and per-block triangle-vertex pool
+/// lookup caching. Opt-in with `WINMAC_RAY_QUERY_OPT=1`.
+pub(crate) fn ray_query_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_RAY_QUERY_OPT").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_RAY_QUERY_OPT=1: bit-exact ray-query lowering optimisations enabled");
+        }
+        on
+    })
+}
+
+/// Whether `winmac_shader::emit::Options::counted_loops` applies: only with
+/// `WINMAC_COUNTED_LOOPS=1`.
+pub(crate) fn counted_loops() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_COUNTED_LOOPS").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_COUNTED_LOOPS=1: loops that end by themselves are not counted in translated shaders");
+        }
+        on
+    })
+}
+
+/// Whether `winmac_shader::emit::Options::no_loop_discard` applies: only with
+/// `WINMAC_NO_LOOP_DISCARD=1`.
+pub(crate) fn no_loop_discard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_NO_LOOP_DISCARD").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_NO_LOOP_DISCARD=1: loops add no discard to translated pixel shaders");
+        }
+        on
+    })
+}
+
+/// Whether `winmac_shader::emit::Options::meet_together` applies: only with
+/// `WINMAC_MEET_TOGETHER=1`.
+pub(crate) fn meet_together() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_MEET_TOGETHER").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_MEET_TOGETHER=1: hand-overs in a row share one group wait in translated compute shaders");
+        }
+        on
+    })
+}
+
+/// `winmac_shader::emit::Options::join_reads`: `WINMAC_JOIN_READS=1` or `2`;
+/// anything else is off. Only where the converter adds no bounds checks to any
+/// program: with them a read of four dwords across a view's end may lose those
+/// inside.
+pub(crate) fn join_reads() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let var = |name: &str| std::env::var(name).ok();
+        let asked = var("WINMAC_JOIN_READS");
+        let (bounds, bounds_for) = (var("WINMAC_METAL_BOUNDS"), var("WINMAC_METAL_BOUNDS_FOR"));
+        let level = join_reads_from(asked.as_deref(), bounds.as_deref(), bounds_for.as_deref());
+        if level != 0 {
+            tracing::info!(level, "WINMAC_JOIN_READS: neighbouring dwords of read-only buffers are read together in translated shaders");
+        } else if join_reads_from(asked.as_deref(), Some("0"), None) != 0 {
+            tracing::warn!("WINMAC_JOIN_READS is off: it needs WINMAC_METAL_BOUNDS=0 and no WINMAC_METAL_BOUNDS_FOR");
+        }
+        level
+    })
+}
+
+fn join_reads_from(value: Option<&str>, bounds: Option<&str>, bounds_for: Option<&str>) -> u8 {
+    let unchecked = bounds.map(str::trim) == Some("0") && matches!(bounds_for.map(str::trim), None | Some("" | "0"));
+    match value.map(str::trim) {
+        Some("1") if unchecked => 1,
+        Some("2") if unchecked => 2,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod join_reads_tests {
+    use super::join_reads_from;
+
+    #[test]
+    fn reads_are_joined_only_without_bounds_checks() {
+        assert_eq!(join_reads_from(None, Some("0"), None), 0);
+        assert_eq!(join_reads_from(Some("1"), Some("0"), None), 1);
+        assert_eq!(join_reads_from(Some(" 2 "), Some("0"), Some("0")), 2);
+        assert_eq!(join_reads_from(Some("0"), Some("0"), None), 0);
+        for (bounds, bounds_for) in [(None, None), (Some("1"), None), (Some("0"), Some("1"))] {
+            assert_eq!(join_reads_from(Some("2"), bounds, bounds_for), 0);
+        }
+    }
+}
+
 /// [`ray_queries`] for the program in `container`. A program `WINMAC_SHADER_REPLACE` names takes its
 /// replacement, which fits the translation that walks, not the one that traces: it is not one.
 pub(crate) fn ray_queries_for(container: &[u8]) -> bool {
@@ -1451,6 +1551,16 @@ pub(crate) fn shader_clean() -> u32 {
         // with no branch on its format's kind. For GPUs whose format alone decides what the registers hold.
         if std::env::var("WINMAC_TYPED_ONE").is_ok_and(|v| v.trim() == "1") {
             passes |= winmac_shader::emit::clean::TYPED_ONE;
+        }
+        // `WINMAC_MEET_UNIFORM=1` (off unless set): drops lockstep branch barriers whose per-thread condition is
+        // already proven group-uniform across every thread of the group (including inside uniform loops). Exact.
+        if std::env::var("WINMAC_MEET_UNIFORM").is_ok_and(|v| v.trim() == "1") {
+            passes |= winmac_shader::emit::clean::MEET_UNIFORM;
+        }
+        // `WINMAC_MEET_PINGPONG=1` (off unless set): drops the post-load barrier of self-exposed loop hand-overs
+        // by double-buffering their group-shared slots on a 1-bit per-block execution parity. Exact.
+        if std::env::var("WINMAC_MEET_PINGPONG").is_ok_and(|v| v.trim() == "1") {
+            passes |= winmac_shader::emit::clean::MEET_PINGPONG;
         }
         // `WINMAC_SLOT_NULLS=1` (off unless set; needs `WINMAC_METAL_BOUNDS=0`): a raw or structured shader view at a
         // computed heap index is read without asking whether the slot holds a buffer view: if not, the slot has the null

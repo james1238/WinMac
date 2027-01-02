@@ -1197,6 +1197,28 @@ static void install_mouse_monitor_main(void)
 }
 @end
 
+// WINMAC_METAL_FULLSCREEN_DIRECT=1: the title below leaves the title bar while
+// the window is in full screen. With it there macOS composes the window with the
+// desktop, though it is out of sight; without it the picture can be shown directly.
+static void title_out_of_full_screen(NSWindow *window, NSTitlebarAccessoryViewController *accessory)
+{
+    const char *e = getenv("WINMAC_METAL_FULLSCREEN_DIRECT");
+    if (!e || strcmp(e, "1")) return;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    __weak NSWindow *weak = window;
+    [center addObserverForName:NSWindowWillEnterFullScreenNotification object:window queue:nil usingBlock:^(NSNotification *note) {
+        (void)note;
+        [accessory removeFromParentViewController];
+        weak.titleVisibility = NSWindowTitleVisible;
+    }];
+    [center addObserverForName:NSWindowDidExitFullScreenNotification object:window queue:nil usingBlock:^(NSNotification *note) {
+        (void)note;
+        if (![weak.titlebarAccessoryViewControllers containsObject:accessory]) [weak addTitlebarAccessoryViewController:accessory];
+        weak.titleVisibility = NSWindowTitleHidden;
+        [(WinMacTitleView *)accessory.view resizeForWindow:nil];
+    }];
+}
+
 // Keep Wine's window title for the Window menu and accessibility. Display it
 // beside the traffic lights, including any subsequent frame statistics.
 static void install_left_title(NSWindow *window)
@@ -1223,6 +1245,7 @@ static void install_left_title(NSWindow *window)
     [NSNotificationCenter.defaultCenter addObserver:container selector:@selector(resizeForWindow:)
         name:NSWindowDidResizeNotification object:window];
     [container resizeForWindow:nil];
+    title_out_of_full_screen(window, accessory);
 }
 
 #include "hdr.h"
@@ -5146,7 +5169,10 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
     static id<MTLComputePipelineState> made[8];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        ambient_cells = [device newBufferWithLength:(2 * 2304 + 2 + 2 * 144) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        int bhInvTheta2 = 9;
+        BOOL useHoldEarly = NO;
+        ambient_bh_configure(gpu_family, &bhInvTheta2, &useHoldEarly);
+        ambient_cells = [device newBufferWithLength:(2 * 2304 + 2 + (ambient_bh_enabled ? 4 : 2) * 144) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         if (ambient_cells) { memset(ambient_cells.contents, 0, ambient_cells.length); make_resident(ambient_cells); }
         if (ambient_points) { memset(ambient_points.contents, 0, ambient_points.length); make_resident(ambient_points); }
@@ -5168,7 +5194,10 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         co.preprocessorMacros = @{@"AMBIENT_RECIP": @(useRecip ? 1 : 0), @"AMBIENT_SHADE": @(useShade ? 1 : 0),
                                   @"AMBIENT_UNROLL_AO": @(ambient_unroll_ao),
                                   @"AMBIENT_FAST_TRIG": @(useFastTrig ? 1 : 0),
-                                  @"AMBIENT_UNROLL": @(useUnroll ? 1 : 0)};
+                                  @"AMBIENT_UNROLL": @(useUnroll ? 1 : 0),
+                                  @"AMBIENT_BH": @(ambient_bh_enabled ? 1 : 0),
+                                  @"AMBIENT_BH_INV_THETA2": @(bhInvTheta2),
+                                  @"AMBIENT_HOLD_EARLY": @(useHoldEarly ? 1 : 0)};
         if (useFastTrig)
             fprintf(stderr, "winmac_metal: ambient fast trig and coarse recip enabled (WINMAC_METAL_AMBIENT_FAST_TRIG=1)\n");
         if (useUnroll)
@@ -7987,7 +8016,7 @@ static NTSTATUS submit(void *p)
                 // ambient_raise bounds-checks the last partial row and column.
                 MTLSize groups = MTLSizeMake(o[4], o[5], o[6]);
                 MTLSize threads = tgs[o[0]];
-                if (use_depth && cached_raise_threads.width) {
+                if (!ambient_bh_gather_dims(o[0], o, ap, &groups, &threads) && use_depth && cached_raise_threads.width) {
                     threads = cached_raise_threads;
                     groups.width = (groups.width * 8 + threads.width - 1) / threads.width;
                     groups.height = (groups.height * 8 + threads.height - 1) / threads.height;

@@ -26,7 +26,7 @@ use std::collections::HashMap;
 
 use super::super::{Bin, Cast, Const, Inst, Op, Term, Ty, TypeDef, V, for_each_operand, pred};
 use super::group::{Did, Group, differs};
-use super::{Effect, LANES, MEET, Module, Tree, mask, signed};
+use super::{Effect, LANES, MEET, MEET_PINGPONG, MEET_UNIFORM, Module, Tree, mask, signed};
 
 /// The blocks run before [`run`] stops a program (loops whose count comes
 /// from made-up values run long).
@@ -156,13 +156,14 @@ pub(crate) type Event = (String, Vec<u64>);
 pub(crate) fn before(m: &mut Module, passes: u32, size: Option<[u32; 3]>) -> Before {
     note(m, size);
     let (shape, bytes, ssa) = (m.written_shape(), if armed() { m.write().len() } else { 0 }, ssa(m).err());
-    let meets = passes & MEET != 0 && !m.meetings.is_empty();
+    let meet_bits = passes & (MEET | MEET_UNIFORM | MEET_PINGPONG);
+    let meets = meet_bits != 0 && !m.meetings.is_empty();
     // (The smaller groups: one of 1024 threads takes seconds.)
     let own = passes & LANES != 0;
     let size = size.filter(|s| (meets || own) && s.iter().product::<u32>() <= 256);
     let groups = size.map_or(Vec::new(), |s| groups(m, s));
     if meets {
-        m.optimise(MEET);
+        m.optimise(meet_bits);
         m.meetings.clear();
     }
     let runs = SEEDS.iter().map(|&s| run_as(m, s, own)).collect();
@@ -619,6 +620,7 @@ fn run_as(m: &Module, seed: u64, own: bool) -> (Vec<Event>, bool) {
     let fit = |ty: Ty, x: u64| fit(m, ty, x);
     let mut vals: Vec<Option<u64>> = vec![None; m.insts.len()];
     let mut memory: HashMap<u64, u64> = HashMap::new();
+    let mut reads = Reads::default();
     // Bumped by every effect: what reads of memory see.
     let mut writes = 0u64;
     // Bumped by every effect and every block entered: what wave operations
@@ -693,7 +695,8 @@ fn run_as(m: &Module, seed: u64, own: bool) -> (Vec<Event>, bool) {
             }
             let ty = inst.ty;
             let r = match &inst.op {
-                Op::Bin(..) | Op::Cmp(..) | Op::Select(..) | Op::Cast(..) | Op::Extract(..) | Op::Gep(..) => pure(m, seed, inst, &args),
+                Op::Extract(_, n) => (reads.dword(m, ty, seed, args[0], *n)).unwrap_or_else(|| pure(m, seed, inst, &args)),
+                Op::Bin(..) | Op::Cmp(..) | Op::Select(..) | Op::Cast(..) | Op::Gep(..) => pure(m, seed, inst, &args),
                 Op::Load(_) => {
                     let p = args[0];
                     let x = memory
@@ -766,10 +769,19 @@ fn run_as(m: &Module, seed: u64, own: bool) -> (Vec<Event>, bool) {
                         ("dx.op.binary.i32", &[39, x, y]) => x.max(y),
                         ("dx.op.binary.i32", &[40, x, y]) => x.min(y),
                         ("dx.op.unaryBits.i32", &[31, x]) => u64::from(x.count_ones()),
+                        // The lowest set bit, all ones for none.
+                        ("dx.op.unaryBits.i32", &[32, x]) => match x as u32 {
+                            0 => 0xFFFF_FFFF,
+                            x => u64::from(x.trailing_zeros()),
+                        },
                         _ => hash(seed, &w),
                     };
                     let read = matches!(effects[*f as usize], Effect::Reads | Effect::Lanes);
-                    fit(ty, if read { small(seed, x) } else { x })
+                    if reads.note(m, &func.name, operands, &args, x, writes) {
+                        x
+                    } else {
+                        fit(ty, if read { small(seed, x) } else { x })
+                    }
                 }
                 Op::Phi(_) => {
                     fail(&mut trace, format!("join %{i} in a block's body"));
@@ -805,6 +817,33 @@ fn run_as(m: &Module, seed: u64, own: bool) -> (Vec<Event>, bool) {
         };
     }
     (trace, true)
+}
+
+/// The raw buffer reads a run has made: one of several dwords gives the dwords the single reads of their places give,
+/// so that a pass may join reads ([`super::join_reads`]). A read's place is 32 bits, and dwords after its first
+/// don't go round there.
+#[derive(Default)]
+pub(super) struct Reads(HashMap<u64, (u64, u64, u64)>);
+
+impl Reads {
+    /// Notes the call `operands` of function `name`, run on `args`, that gave `result` after `writes` writes, if it is
+    /// one.
+    pub(super) fn note(&mut self, m: &Module, name: &str, operands: &[V], args: &[u64], result: u64, writes: u64) -> bool {
+        if !name.starts_with("dx.op.rawBufferLoad.") || args.len() != 6 {
+            return false;
+        }
+        let whole = matches!(operands[3], V::Const(c) if matches!(m.consts[c as usize].1, Const::Undef));
+        let (index, place) = if whole { (1 << 40, args[2]) } else { (args[2], args[3]) };
+        self.0.insert(result, (hash(13, &[name_word(name), args[1], index, writes]), place & 0xFFFF_FFFF, args[4]));
+        true
+    }
+
+    /// Dword `n` of the read that gave `result`, if that was one.
+    pub(super) fn dword(&self, m: &Module, ty: Ty, seed: u64, result: u64, n: u32) -> Option<u64> {
+        let &(view, place, mask) = self.0.get(&result).filter(|_| n < 4)?;
+        let there = if mask >> n & 1 != 0 { place + 4 * u64::from(n) } else { u64::MAX };
+        Some(fit(m, ty, small(seed, hash(seed, &[14, view, there]))))
+    }
 }
 
 #[cfg(test)]
