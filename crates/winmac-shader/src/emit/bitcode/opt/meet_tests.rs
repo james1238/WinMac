@@ -3,7 +3,7 @@
 
 use super::super::{Attr, Bin, First, Module, Skip, Term, V, Votes, pred};
 use super::group::{Did, Group, differs};
-use super::{ALL, DEAD, MEET};
+use super::{ALL, DEAD, MEET, MEET_PINGPONG, MEET_UNIFORM};
 
 /// A program under construction: the block being written, and what it calls.
 struct Kit {
@@ -670,4 +670,266 @@ fn random_groups_do_what_they_did_with_own_branches() {
     }
     assert!(skips > 400, "{skips} own branches");
     assert!(reads[1] <= reads[0], "{reads:?}");
+}
+
+/// [`MEET_UNIFORM`]: a uniform `Votes::First` / `Votes::Any` / `Votes::All` loop-exit
+/// branch drops its lockstep barrier even when the loop contains another barrier.
+#[test]
+fn uniform_loop_decision_drops_barrier() {
+    for size in SIZES {
+        for by in [Votes::First, Votes::Any, Votes::All] {
+            let mut k = Kit::new(size);
+            let i32t = k.m.int(32);
+            let limit = k.field(0);
+            let three = k.m.i32(3);
+            let limit = k.m.bin(k.b, Bin::And, limit, three);
+            let one = k.m.i32(1);
+            let limit = k.m.bin(k.b, Bin::Add, limit, one);
+            let (head, exit) = (k.m.new_block(), k.m.new_block());
+            let entry = k.b;
+            k.m.terminate(entry, Term::Br(head));
+            let idx = k.m.phi(head, i32t);
+            let acc = k.m.phi(head, i32t);
+            k.b = head;
+            let bit = k.m.cmp(k.b, pred::IULT, k.flat, limit);
+            let v = k.votes(bit, true);
+            let next_acc = k.m.bin(k.b, Bin::Xor, acc, v);
+            let next_idx = k.m.bin(k.b, Bin::Add, idx, one);
+            let more = k.m.cmp(k.b, pred::IULT, next_idx, limit);
+            let group = k.decide(more, by);
+            let latch = k.b;
+            k.m.terminate(latch, Term::CondBr(group, head, exit));
+            let zero = k.m.i32(0);
+            k.m.set_phi(idx, vec![(zero, entry), (next_idx, latch)]);
+            k.m.set_phi(acc, vec![(zero, entry), (next_acc, latch)]);
+            k.b = exit;
+            k.write(0, acc);
+            let (barriers, _, m) = k.clean_named(ALL | MEET_UNIFORM, &format!("uniform loop {size:?} {by:?}"));
+            super::check::ssa(&m).expect("valid SSA");
+            assert!(barriers[1] < barriers[0], "expected uniform loop decision barrier dropped: {barriers:?}");
+            // With MEET_UNIFORM, only the single `votes` hand-over remains (its 2 barriers);
+            // the `decide` meeting is gone completely.
+            assert_eq!(barriers[1], 2, "only votes barriers remain: {barriers:?}");
+        }
+    }
+}
+
+/// [`MEET_PINGPONG`]: a self-exposed loop hand-over drops its post-load barrier via
+/// 1-bit parity ping-pong double-buffering and stays exact under skewed wave order.
+#[test]
+fn pingpong_drops_second_loop_barrier() {
+    for size in SIZES {
+        let mut k = Kit::new(size);
+        let i32t = k.m.int(32);
+        let limit = k.m.i32(5);
+        let one = k.m.i32(1);
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        let entry = k.b;
+        k.m.terminate(entry, Term::Br(head));
+        let idx = k.m.phi(head, i32t);
+        let acc = k.m.phi(head, i32t);
+        k.b = head;
+        let x = k.m.bin(k.b, Bin::Xor, k.flat, idx);
+        let low = k.m.bin(k.b, Bin::And, x, one);
+        let z0 = k.m.i32(0);
+        let bit = k.m.cmp(k.b, pred::NE, low, z0);
+        let v = k.votes(bit, true);
+        let next_acc = k.m.bin(k.b, Bin::Add, acc, v);
+        let next_idx = k.m.bin(k.b, Bin::Add, idx, one);
+        let more = k.m.cmp(k.b, pred::IULT, next_idx, limit);
+        let latch = k.b;
+        k.m.terminate(latch, Term::CondBr(more, head, exit));
+        let zero = k.m.i32(0);
+        k.m.set_phi(idx, vec![(zero, entry), (next_idx, latch)]);
+        k.m.set_phi(acc, vec![(zero, entry), (next_acc, latch)]);
+        k.b = exit;
+        k.write(0, acc);
+        let (barriers, met, m) = k.clean_named(ALL | MEET_PINGPONG, &format!("pingpong loop {size:?}"));
+        super::check::ssa(&m).expect("valid SSA");
+        assert_eq!(barriers, [2, 1], "post-load barrier dropped: {barriers:?}");
+        assert!(met[1] * 2 == met[0], "dynamic barriers halved: {met:?}");
+    }
+}
+
+/// [`MEET_PINGPONG`] refuses to cross a 32 KiB threadgroup-memory occupancy tier
+/// (e.g., 16 KiB -> >16 KiB, which would halve active threadgroups per core),
+/// while still applying when existing LDS leaves headroom within the same tier.
+#[test]
+fn pingpong_respects_tgsm_occupancy_tier() {
+    let build = |extra_dwords: u32| {
+        let mut k = Kit::new([64, 1, 1]);
+        let i32t = k.m.int(32);
+        let pad_ty = k.m.array(extra_dwords, i32t);
+        let _ = k.m.global("title_lds", pad_ty, 3);
+        let limit = k.m.i32(4);
+        let one = k.m.i32(1);
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        let entry = k.b;
+        k.m.terminate(entry, Term::Br(head));
+        let idx = k.m.phi(head, i32t);
+        let acc = k.m.phi(head, i32t);
+        k.b = head;
+        let x = k.m.bin(k.b, Bin::Xor, k.flat, idx);
+        let low = k.m.bin(k.b, Bin::And, x, one);
+        let z0 = k.m.i32(0);
+        let bit = k.m.cmp(k.b, pred::NE, low, z0);
+        let v = k.votes(bit, true);
+        let next_acc = k.m.bin(k.b, Bin::Add, acc, v);
+        let next_idx = k.m.bin(k.b, Bin::Add, idx, one);
+        let more = k.m.cmp(k.b, pred::IULT, next_idx, limit);
+        let latch = k.b;
+        k.m.terminate(latch, Term::CondBr(more, head, exit));
+        let zero = k.m.i32(0);
+        k.m.set_phi(idx, vec![(zero, entry), (next_idx, latch)]);
+        k.m.set_phi(acc, vec![(zero, entry), (next_acc, latch)]);
+        k.b = exit;
+        k.write(0, acc);
+        k
+    };
+    // 16 KiB - 8 B (4094 dwords + 2-dword votes slot = exact 16 KiB, tier = 2):
+    // doubling the slot crosses 16 KiB into tier 1, so ping-pong must skip.
+    let (bars_cliff, _, m_cliff) = build(4094).clean_named(ALL | MEET_PINGPONG, "pingpong 16KiB cliff");
+    super::check::ssa(&m_cliff).expect("valid SSA");
+    assert_eq!(bars_cliff, [2, 2], "must not cross 16 KiB occupancy cliff: {bars_cliff:?}");
+
+    // 12 KiB (3072 dwords, tier = 2 before and after): ping-pong still applies.
+    let (bars_ok, _, m_ok) = build(3072).clean_named(ALL | MEET_PINGPONG, "pingpong 12KiB same tier");
+    super::check::ssa(&m_ok).expect("valid SSA");
+    assert_eq!(bars_ok, [2, 1], "within-tier ping-pong should still drop barrier: {bars_ok:?}");
+}
+
+/// [`MEET_UNIFORM`] negative test: a per-lane divergent loop decision must keep
+/// its lockstep barrier so waves stay synchronized on loop exit.
+#[test]
+fn divergent_loop_decision_keeps_barrier() {
+    for size in SIZES {
+        let mut k = Kit::new(size);
+        let i32t = k.m.int(32);
+        let three = k.m.i32(3);
+        let one = k.m.i32(1);
+        // Per-lane trip count: lane `flat` runs `(flat & 3) + 1` iterations.
+        let my_limit = k.m.bin(k.b, Bin::And, k.flat, three);
+        let my_limit = k.m.bin(k.b, Bin::Add, my_limit, one);
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        let entry = k.b;
+        k.m.terminate(entry, Term::Br(head));
+        let idx = k.m.phi(head, i32t);
+        let acc = k.m.phi(head, i32t);
+        k.b = head;
+        let bit = k.m.cmp(k.b, pred::IULT, idx, my_limit);
+        let v = k.votes(bit, true);
+        let next_acc = k.m.bin(k.b, Bin::Xor, acc, v);
+        let next_idx = k.m.bin(k.b, Bin::Add, idx, one);
+        let more = k.m.cmp(k.b, pred::IULT, next_idx, my_limit);
+        let group = k.decide(more, Votes::Any);
+        let latch = k.b;
+        k.m.terminate(latch, Term::CondBr(group, head, exit));
+        let zero = k.m.i32(0);
+        k.m.set_phi(idx, vec![(zero, entry), (next_idx, latch)]);
+        k.m.set_phi(acc, vec![(zero, entry), (next_acc, latch)]);
+        k.b = exit;
+        k.write(0, acc);
+        let (barriers, _, m) = k.clean_named(ALL | MEET_UNIFORM, &format!("divergent loop {size:?}"));
+        super::check::ssa(&m).expect("valid SSA");
+        // Both meetings (`votes` and the divergent loop `decide`) must stay.
+        assert!(barriers[1] >= 2, "divergent loop decision barrier must stay: {barriers:?}");
+    }
+}
+
+/// [`MEET_UNIFORM`] + [`MEET_PINGPONG`] across 120 randomized whole-threadgroup programs
+/// (both skewed and unskewed host-wave scheduling, 1-wave and 2-wave thread groups).
+#[test]
+fn random_groups_do_what_they_did_with_uniform_and_pingpong() {
+    let (mut base_bars, mut opt_bars) = (0usize, 0usize);
+    let (mut base_met, mut opt_met) = (0u32, 0u32);
+    for seed in 1..=120 {
+        for base_passes in [MEET, ALL] {
+            let (b0, m0, _) = random_group(seed).clean_named(base_passes, &format!("base {seed} p={base_passes}"));
+            let passes = base_passes | MEET_UNIFORM | MEET_PINGPONG;
+            let (b1, m1, m) = random_group(seed).clean_named(passes, &format!("uni+pp {seed} p={passes}"));
+            super::check::ssa(&m).unwrap_or_else(|e| panic!("SSA error on seed {seed}: {e}"));
+            base_bars += b0[1];
+            opt_bars += b1[1];
+            base_met += m0[1];
+            opt_met += m1[1];
+        }
+    }
+    assert!(opt_bars < base_bars, "expected fewer static barriers: base={base_bars} opt={opt_bars}");
+    assert!(opt_met < base_met, "expected fewer dynamic meetings: base={base_met} opt={opt_met}");
+}
+
+/// [`MEET_UNIFORM`] UAV-aliasing soundness guard: a read-only SRV load (`rawBufferLoad`
+/// through a non-UAV `annotateHandle`) is only considered group-uniform when the shader
+/// performs no UAV writes at all. If any UAV write exists, another descriptor could alias
+/// the same memory and diverge threads across the dropped barrier.
+#[test]
+fn srv_load_uniform_only_without_uav_writes() {
+    let run = |with_uav_write: bool, passes: u32| {
+        let mut k = Kit::new([64, 1, 1]);
+        let (i8t, i32t) = (k.m.int(8), k.m.int(32));
+        let i8p = k.m.ptr(i8t);
+        let handle = k.m.named_struct("dx.types.Handle", vec![i8p]);
+        let props = k.m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let ann_ty = k.m.func_ty(handle, vec![i32t, handle, props]);
+        k.m.ptr(ann_ty);
+        let annotate = k.m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let raw_ty = k.m.func_ty(i32t, vec![i32t, handle, i32t, i32t, i8t, i32t]);
+        k.m.ptr(raw_ty);
+        let raw_load = k.m.function("dx.op.rawBufferLoad.i32", raw_ty, Some(Attr::ReadOnly), false);
+        let undef_h = k.m.undef(handle);
+        let k216 = k.m.i32(216);
+        let kind_srv = k.m.i32(11);
+        let zero = k.m.i32(0);
+        let prop_c = k.m.aggregate(props, &[kind_srv, zero]);
+        let srv = k.m.call(k.b, annotate, vec![k216, undef_h, prop_c]);
+        let k139 = k.m.i32(139);
+        let mask1 = k.m.int_const(i8t, 1);
+        let align4 = k.m.i32(4);
+        let loaded = k.m.call(k.b, raw_load, vec![k139, srv, zero, zero, mask1, align4]);
+        let cond = k.m.cmp(k.b, pred::NE, loaded, zero);
+        let group = k.decide(cond, Votes::First);
+        let (then_b, exit_b) = (k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::CondBr(group, then_b, exit_b));
+        k.b = then_b;
+        let bit = k.m.cmp(k.b, pred::NE, k.flat, zero);
+        let voted = k.votes(bit, true);
+        let sink_ty = k.m.array(1, i32t);
+        let sink = k.m.global("sink_lds", sink_ty, 3);
+        let ptr = k.m.element(k.b, sink, zero);
+        k.m.store(k.b, ptr, voted);
+        if with_uav_write {
+            k.write(0, voted);
+        }
+        k.m.terminate(then_b, Term::Br(exit_b));
+        k.b = exit_b;
+        k.m.terminate(exit_b, Term::Ret);
+        let effects = k.m.effects();
+        let tree = k.m.dominator_tree();
+        let mut reached = vec![false; k.m.blocks.len()];
+        for &b in &tree.order {
+            reached[b] = true;
+        }
+        let (u, _) = k.m.group_uniform(&effects, &tree, &reached, false);
+        let V::Inst(loaded_i) = loaded else { panic!("expected inst") };
+        let loaded_uniform = u[loaded_i as usize];
+        let mut m = k.m;
+        m.optimise(passes);
+        let bars = m.blocks.iter().flat_map(|b| &b.body).filter(|&&i| m.waits(i)).count();
+        (loaded_uniform, bars)
+    };
+    let (u_with_uav, base_with_uav) = run(true, ALL);
+    let (_, opt_with_uav) = run(true, ALL | MEET_UNIFORM);
+    assert!(!u_with_uav, "SRV load must NOT be uniform when shader writes a UAV");
+    assert_eq!(
+        opt_with_uav, base_with_uav,
+        "MEET_UNIFORM must keep outer branch barrier when shader writes a UAV (base={base_with_uav}, opt={opt_with_uav})"
+    );
+
+    let (u_no_uav, base_no_uav) = run(false, ALL);
+    let (_, opt_no_uav) = run(false, ALL | MEET_UNIFORM);
+    assert!(u_no_uav, "SRV load should be uniform when shader writes no UAV");
+    assert!(
+        opt_no_uav < base_no_uav,
+        "MEET_UNIFORM should drop uniform SRV branch barrier when shader writes no UAV (base={base_no_uav}, opt={opt_no_uav})"
+    );
 }
